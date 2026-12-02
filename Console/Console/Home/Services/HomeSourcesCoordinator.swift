@@ -8,13 +8,16 @@ final class HomeSourcesCoordinator {
     private let jiraController: JiraPanelController
     private let jiraURLProvider: () -> String?
     private let now: () -> Date
+    private let isPaused: @MainActor () -> Bool
     var refreshReviewsHandler: (@MainActor () -> Void)?
 
     init(jiraController: JiraPanelController, jiraURLProvider: @escaping () -> String?,
-         now: @escaping () -> Date = Date.init) {
+         now: @escaping () -> Date = Date.init,
+         isPaused: @escaping @MainActor () -> Bool = { false }) {
         self.jiraController = jiraController
         self.jiraURLProvider = jiraURLProvider
         self.now = now
+        self.isPaused = isPaused
     }
 
     func activate() {
@@ -26,13 +29,19 @@ final class HomeSourcesCoordinator {
     func refreshJira() { jiraController.refresh() }
 
     func refreshStaleSources() {
+        refreshStaleJira()
+        // The scheduler owns the review timestamp and in-flight guard.
+        refreshReviewsHandler?()
+    }
+
+    /// Automated only; explicit refreshes go through `refreshJira`.
+    func refreshStaleJira() {
+        guard !isPaused() else { return }
         let state = jiraController.state
         if !jiraController.isRefreshing, isRefreshEligible(state),
            Self.needsAutoRefresh(lastRefreshedAt: state.refreshedAt, now: now()) {
             jiraController.refresh()
         }
-        // The scheduler owns the review timestamp and in-flight guard.
-        refreshReviewsHandler?()
     }
 
     private func isRefreshEligible(_ state: JiraPanelState) -> Bool {

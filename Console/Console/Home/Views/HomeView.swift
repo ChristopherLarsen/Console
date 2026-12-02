@@ -19,7 +19,8 @@ struct HomeView: View {
         let reviewsController = MRReviewScanController.shared
         _sources = State(initialValue: HomeSourcesCoordinator(
             jiraController: jiraController,
-            jiraURLProvider: { UserDefaults.standard.string(forKey: "webViewJiraURL") }
+            jiraURLProvider: { UserDefaults.standard.string(forKey: "webViewJiraURL") },
+            isPaused: { SystemActivityMonitor.shared.isPaused }
         ))
         _model = State(initialValue: HomeBoardModel(
             jiraController: jiraController,
@@ -34,6 +35,15 @@ struct HomeView: View {
             .onAppear {
                 installActionSeams()
                 sources.activate()
+            }
+            .onChange(of: SystemActivityMonitor.shared.isPaused) { _, paused in
+                // After wake, catch up once if Jira went stale. The GitLab
+                // scheduler handles its own catch-up.
+                guard !paused else { return }
+                Task {
+                    try? await Task.sleep(for: .seconds(SystemActivityMonitor.resumeGrace))
+                    sources.refreshStaleJira()
+                }
             }
             .onChange(of: webViewJiraURL) {
                 sources.jiraURLChanged()

@@ -87,7 +87,7 @@ struct ConsoleApp: App {
     @State private var iosBuildCoordinator: IOSBuildCoordinator
     @State private var launchCoordinator: SessionLaunchCoordinator
     @State private var managedClaudeService = ManagedClaudeService()
-    @State private var mrReviewScanScheduler = MRReviewScanScheduler()
+    @State private var mrReviewScanScheduler = MRReviewScanScheduler(activity: .shared)
     @State private var mrResponsePrep: MRResponsePrepController
     @State private var storySynopses = StorySynopsisController()
     @State private var sessionWorkspaceLayout = SessionWorkspaceLayoutController()

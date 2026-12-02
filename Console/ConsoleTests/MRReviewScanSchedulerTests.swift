@@ -58,6 +58,131 @@ final class MRReviewScanSchedulerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(scans, 3, "The timer must rescan every 10-minute interval")
     }
 
+    // MARK: - Sleep
+
+    private final class SleepRig {
+        let center = NotificationCenter()
+        var current = Date(timeIntervalSince1970: 1_000_000)
+        var scans = 0
+        var delays: [TimeInterval] = []
+        var gate: CheckedContinuation<Void, Never>?
+        var holdScan = false
+        var displayAsleep = false
+    }
+
+    /// Short delays advance the clock; full intervals park until cancelled.
+    private func makeSleepScheduler(_ rig: SleepRig, defaults: UserDefaults) -> (MRReviewScanScheduler, SystemActivityMonitor) {
+        let monitor = SystemActivityMonitor(center: rig.center, displayIsAsleep: { rig.displayAsleep })
+        let scheduler = MRReviewScanScheduler(
+            defaults: defaults,
+            reviewsURLProvider: { "https://gitlab.example.com/project/-/merge_requests" },
+            performer: { @MainActor in
+                rig.scans += 1
+                if rig.holdScan { await withCheckedContinuation { rig.gate = $0 } }
+            },
+            now: { rig.current },
+            sleep: { @MainActor delay in
+                rig.delays.append(delay)
+                if delay <= SystemActivityMonitor.resumeGrace {
+                    rig.current.addTimeInterval(delay)
+                    await Task.yield()
+                } else {
+                    try? await Task.sleep(for: .seconds(60))
+                }
+            },
+            notificationCenter: NotificationCenter(),
+            activity: monitor
+        )
+        return (scheduler, monitor)
+    }
+
+    private func settle() async { try? await Task.sleep(nanoseconds: 50_000_000) }
+
+    func testSleepPausesLoopAndOverdueWakeScansOnce() async {
+        let defaults = makeDefaults()
+        configure(defaults: defaults, enabled: true)
+        let rig = SleepRig()
+        let (scheduler, _) = makeSleepScheduler(rig, defaults: defaults)
+        scheduler.start()
+        defer { scheduler.stop() }
+        await settle()
+        XCTAssertEqual(rig.scans, 1)
+
+        rig.center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        rig.center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        rig.current.addTimeInterval(4 * 3600)
+        let sleepsBefore = rig.delays.count
+        scheduler.fireIfDue()
+        scheduler.scanOnAppearance()
+        scheduler.start()
+        await settle()
+        XCTAssertEqual(rig.scans, 1)
+        XCTAssertEqual(rig.delays.count, sleepsBefore, "A paused loop must not spin")
+
+        // A wake with the displays still off stays paused.
+        rig.displayAsleep = true
+        rig.center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        await settle()
+        XCTAssertEqual(rig.scans, 1)
+
+        rig.displayAsleep = false
+        rig.center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        rig.center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        await settle()
+        XCTAssertEqual(rig.scans, 2)
+        XCTAssertTrue(rig.delays.contains(SystemActivityMonitor.resumeGrace))
+    }
+
+    func testWakeBeforeDueDoesNotScan() async {
+        let defaults = makeDefaults()
+        configure(defaults: defaults, enabled: true)
+        let rig = SleepRig()
+        let (scheduler, _) = makeSleepScheduler(rig, defaults: defaults)
+        scheduler.start()
+        defer { scheduler.stop() }
+        await settle()
+        rig.center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        rig.current.addTimeInterval(300)
+        rig.center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        await settle()
+        XCTAssertEqual(rig.scans, 1)
+        XCTAssertEqual(rig.delays.last, 600)
+    }
+
+    func testInFlightScanFinishesWhilePaused() async {
+        let defaults = makeDefaults()
+        configure(defaults: defaults, enabled: true)
+        let rig = SleepRig()
+        rig.holdScan = true
+        let (scheduler, _) = makeSleepScheduler(rig, defaults: defaults)
+        scheduler.start()
+        defer { scheduler.stop() }
+        await settle()
+        rig.center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        rig.gate?.resume()
+        await waitUntilIdle(scheduler)
+        XCTAssertNotNil(scheduler.lastScanFinishedAt)
+        XCTAssertEqual(rig.scans, 1)
+    }
+
+    func testSettingsChangeWhilePausedWaitsForWake() async {
+        let defaults = makeDefaults()
+        configure(defaults: defaults, enabled: false)
+        let rig = SleepRig()
+        rig.displayAsleep = true
+        let (scheduler, monitor) = makeSleepScheduler(rig, defaults: defaults)
+        XCTAssertTrue(monitor.isPaused)
+        scheduler.start()
+        defer { scheduler.stop() }
+        defaults.set(true, forKey: AppSettings.mrScanEnabledKey)
+        scheduler.settingsChanged()
+        await settle()
+        XCTAssertEqual(rig.scans, 0)
+        rig.center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        await settle()
+        XCTAssertEqual(rig.scans, 1)
+    }
+
     func testDefaultsNotificationEnablesLiveScheduler() async {        let defaults = makeDefaults()
         configure(defaults: defaults, enabled: false)
         let center = NotificationCenter()

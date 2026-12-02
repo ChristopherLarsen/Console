@@ -67,6 +67,23 @@ final class HomeSourcesCoordinatorTests: XCTestCase {
         await waitFor(service.reloadCount == 1)
     }
 
+    func testPausedJiraDoesNotRefreshUntilResumed() async {
+        let service = FakeJiraPageService()
+        var paused = true
+        let coordinator = HomeSourcesCoordinator(
+            jiraController: JiraPanelController(service: service),
+            jiraURLProvider: { "https://jira.example.test/issues/" },
+            now: { Date().addingTimeInterval(960) },
+            isPaused: { paused })
+        coordinator.activate()
+        await waitFor(service.extractionCount == 1)
+        coordinator.refreshStaleSources()
+        XCTAssertEqual(service.reloadCount, 0)
+        paused = false
+        coordinator.refreshStaleJira()
+        await waitFor(service.reloadCount == 1)
+    }
+
     func testJiraInFlightIsNotDoubled() async {
         let service = FakeJiraPageService()
         service.hold = true

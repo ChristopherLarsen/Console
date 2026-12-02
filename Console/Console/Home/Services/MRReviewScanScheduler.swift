@@ -8,6 +8,8 @@ import Foundation
 /// Guards: never two scans in flight, never a scan while disabled or
 /// unconfigured. A Settings change restarts the loop so a new interval or
 /// toggle takes effect immediately (with one immediate eligible scan).
+/// Automated scans pause while the system or displays sleep; an in-flight
+/// scan finishes, and an overdue scan runs once shortly after wake.
 @MainActor
 @Observable
 final class MRReviewScanScheduler {
@@ -33,9 +35,11 @@ final class MRReviewScanScheduler {
     private let now: () -> Date
     private let sleep: (TimeInterval) async -> Void
     private let notificationCenter: NotificationCenter
+    private let activity: SystemActivityMonitor?
 
     // MARK: - Scheduling state
 
+    private var isStarted = false
     private var loopTask: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
     private var generation = 0
@@ -58,7 +62,8 @@ final class MRReviewScanScheduler {
         sleep: @escaping (TimeInterval) async -> Void = { interval in
             try? await Task.sleep(nanoseconds: UInt64(max(0, interval) * 1_000_000_000))
         },
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        activity: SystemActivityMonitor? = nil
     ) {
         let source = source ?? MRReviewScanController.shared
         self.defaults = defaults
@@ -75,13 +80,16 @@ final class MRReviewScanScheduler {
         self.now = now
         self.sleep = sleep
         self.notificationCenter = notificationCenter
+        self.activity = activity
+        activity?.onChange { [weak self] paused in self?.activityChanged(paused: paused) }
     }
 
     // MARK: - Lifecycle
 
     /// Idempotent. Starts the interval loop and observes Settings changes.
     func start() {
-        guard loopTask == nil else { return }
+        guard !isStarted else { return }
+        isStarted = true
         lastSettingsSignature = settingsSignature
         nextScanDate = now()
         installSettingsObserver()
@@ -91,6 +99,7 @@ final class MRReviewScanScheduler {
     /// Cancels the loop and observation. Safe to call repeatedly; `start`
     /// may begin a fresh lifecycle afterwards.
     func stop() {
+        isStarted = false
         generation += 1
         scanTask?.cancel()
         loopTask?.cancel()
@@ -107,7 +116,7 @@ final class MRReviewScanScheduler {
     /// scan). Unrelated defaults writes are ignored. No-op when the
     /// scheduler was never started.
     func settingsChanged() {
-        guard loopTask != nil else { return }
+        guard isStarted else { return }
         let signature = settingsSignature
         guard Self.shouldRestartOnSettingsChange(lastSignature: lastSettingsSignature, newSignature: signature) else {
             lastSettingsSignature = signature
@@ -129,6 +138,7 @@ final class MRReviewScanScheduler {
 
     /// Home entry checks run only when stale, independently of the timer toggle.
     func scanOnAppearance() {
+        guard !isPaused else { return }
         guard HomeSourcesCoordinator.needsAutoRefresh(lastRefreshedAt: source.lastSuccessfulUpdate, now: now())
                 || source.status.check == .stale else { return }
         beginScanIfEligible(manual: true, trigger: .background)
@@ -159,13 +169,31 @@ final class MRReviewScanScheduler {
     private func spawnLoop() {
         generation += 1
         scanTask?.cancel()
-        loopTask?.cancel()
         nextScanDate = now()
-        let task = Task { [weak self] in
+        runLoopUnlessPaused()
+    }
+
+    /// Replaces only the timer; an in-flight scan is left running.
+    private func runLoopUnlessPaused() {
+        loopTask?.cancel()
+        loopTask = nil
+        guard !isPaused else { return }
+        loopTask = Task { [weak self] in
             guard let self else { return }
             await self.runLoop()
         }
-        loopTask = task
+    }
+
+    private var isPaused: Bool { activity?.isPaused ?? false }
+
+    private func activityChanged(paused: Bool) {
+        guard isStarted else { return }
+        if !paused {
+            // A date already past the grace period keeps its schedule.
+            let earliest = now().addingTimeInterval(SystemActivityMonitor.resumeGrace)
+            nextScanDate = max(nextScanDate ?? earliest, earliest)
+        }
+        runLoopUnlessPaused()
     }
 
     private func runLoop() async {
@@ -188,6 +216,7 @@ final class MRReviewScanScheduler {
     /// bookkeeping happens synchronously on the caller; the scan body runs
     /// in a detached-from-loop task so a slow scan never delays the loop.
     func fireIfDue() {
+        guard !isPaused else { return }
         let current = now()
         if let nextScanDate, current < nextScanDate { return }
         nextScanDate = current.addingTimeInterval(TimeInterval(effectiveIntervalMinutes * 60))
